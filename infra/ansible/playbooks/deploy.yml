@@ -1,0 +1,106 @@
+---
+- name: Rolling Container Deployment with Rollback Tracking
+  hosts: app_servers
+  serial: 1
+  gather_facts: true
+
+  vars_files:
+    - ../group_vars/all.yml
+
+  vars:
+    host_endpoint: "{{ ansible_host | default('127.0.0.1') }}"
+    health_url: "http://{{ host_endpoint }}:{{ host_port }}{{ health_path }}"
+    previous_image_file: "{{ state_dir }}/previous_image.txt"
+
+  tasks:
+    - name: Ensure deployment state directory exists
+      ansible.builtin.file:
+        path: "{{ state_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Inspect currently running container image (if any)
+      ansible.builtin.command:
+        cmd: "docker inspect --format '{{ \"{{\" }}.Config.Image{{ \"}}\" }}' {{ container_name }}"
+      register: current_container_inspect
+      failed_when: false
+      changed_when: false
+      check_mode: false
+
+    - name: Set previous_image fact
+      ansible.builtin.set_fact:
+        previous_image: >-
+          {{
+            (current_container_inspect.stdout | trim)
+            if (current_container_inspect.rc == 0 and (current_container_inspect.stdout | trim | length > 0))
+            else ''
+          }}
+
+    - name: Record previous running image tag for rollback safety
+      ansible.builtin.copy:
+        content: "{{ previous_image }}\n"
+        dest: "{{ previous_image_file }}"
+        mode: "0644"
+      when: previous_image | length > 0
+
+    - name: Pull target container image
+      ansible.builtin.command:
+        cmd: "docker pull {{ target_image }}"
+      register: docker_pull_result
+      changed_when: "'Downloaded newer image' in docker_pull_result.stdout or 'Pull complete' in docker_pull_result.stdout"
+      when: not (skip_image_pull | default(false) | bool)
+
+    - name: Stop and remove existing container before swap
+      ansible.builtin.command:
+        cmd: "docker rm -f {{ container_name }}"
+      register: docker_rm_result
+      failed_when: false
+      changed_when: docker_rm_result.rc == 0
+      when: current_container_inspect.rc == 0
+
+    - name: Start new container release
+      ansible.builtin.command:
+        cmd: >-
+          docker run -d
+          --name {{ container_name }}
+          --restart unless-stopped
+          -p {{ host_port }}:{{ app_port }}
+          -e APP_NAME={{ app_name }}
+          -e APP_VERSION={{ app_version }}
+          -e APP_ENV={{ app_environment }}
+          -e COMMIT_SHA={{ commit_sha }}
+          -e BUILD_NUMBER={{ build_number }}
+          -e SIMULATE_FAILURE={{ simulate_failure }}
+          {{ target_image }}
+      register: docker_run_result
+      changed_when: true
+
+    - name: Verify rollout health and automatically roll back on failure
+      ansible.builtin.command:
+        cmd: >-
+          python3 {{ playbook_dir }}/../../../scripts/verify_and_rollback.py
+          --health-url {{ health_url }}
+          --target-image {{ target_image }}
+          --previous-image "{{ previous_image }}"
+          --container-name {{ container_name }}
+          --host-port {{ host_port }}
+          --app-port {{ app_port }}
+          --app-env {{ app_environment }}
+          --retries {{ verify_retries }}
+          --interval {{ verify_interval_sec }}
+          --timeout {{ verify_timeout_sec }}
+          {% if previous_image | length > 0 %}
+          --rollback-cmd "ansible-playbook -i {{ inventory_file }} {{ playbook_dir }}/rollback.yml --limit {{ inventory_hostname }} --extra-vars 'rollback_image={{ previous_image }} app_environment={{ app_environment }}'"
+          {% endif %}
+          {% if report_path | length > 0 %}
+          --report-path {{ report_path }}
+          {% endif %}
+      delegate_to: localhost
+      register: verify_result
+      changed_when: false
+      when: run_health_verification | bool and not ansible_check_mode
+
+    - name: Display verification output
+      ansible.builtin.debug:
+        var: verify_result.stdout_lines
+      when: run_health_verification | bool and not ansible_check_mode

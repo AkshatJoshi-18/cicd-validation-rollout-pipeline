@@ -1,0 +1,36 @@
+services:
+  api:
+    build:
+      context: ./app
+      dockerfile: Dockerfile
+      args:
+        APP_NAME: cicd-validation-rollout-api
+        APP_VERSION: ${APP_VERSION:-v1.0.0}
+        APP_ENV: ${APP_ENV:-local}
+        COMMIT_SHA: ${COMMIT_SHA:-local-compose}
+        BUILD_NUMBER: ${BUILD_NUMBER:-1}
+        BUILD_TIMESTAMP: ${BUILD_TIMESTAMP:-2026-12-17T00:00:00Z}
+    image: ${APP_IMAGE:-cicd-validation-rollout-api:v1.0.0}
+    container_name: ${CONTAINER_NAME:-cicd-rollout-local}
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-8080}:8080"
+    environment:
+      APP_NAME: cicd-validation-rollout-api
+      APP_VERSION: ${APP_VERSION:-v1.0.0}
+      APP_ENV: ${APP_ENV:-local}
+      COMMIT_SHA: ${COMMIT_SHA:-local-compose}
+      BUILD_NUMBER: ${BUILD_NUMBER:-1}
+      SIMULATE_FAILURE: ${SIMULATE_FAILURE:-false}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/api/v1/health', timeout=3).status == 200 else 1)",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s

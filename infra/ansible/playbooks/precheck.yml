@@ -1,0 +1,80 @@
+---
+- name: Pre-Deployment Validation Checks
+  hosts: app_servers
+  gather_facts: true
+
+  vars_files:
+    - ../group_vars/all.yml
+
+  tasks:
+    - name: Verify required deployment configuration variables are defined
+      ansible.builtin.assert:
+        that:
+          - target_image is defined
+          - target_image | length > 0
+          - app_environment is defined
+          - app_environment in ['local', 'stage', 'prod']
+          - (host_port | int) > 0
+          - (app_port | int) > 0
+          - container_name is defined and (container_name | length > 0)
+        fail_msg: "Invalid or missing deployment configuration variables."
+        success_msg: "Configuration integrity verified for {{ app_environment }} ({{ target_image }})."
+
+    - name: Check available root filesystem disk space (MB)
+      ansible.builtin.command:
+        cmd: df -Pm /
+      register: df_output
+      changed_when: false
+      check_mode: false
+
+    - name: Assert minimum free disk space is available
+      ansible.builtin.assert:
+        that:
+          - (df_output.stdout_lines[-1].split()[3] | int) >= (min_free_disk_mb | int)
+        fail_msg: >-
+          Insufficient disk space on /: {{ df_output.stdout_lines[-1].split()[3] }} MB available,
+          require at least {{ min_free_disk_mb }} MB.
+        success_msg: >-
+          Disk check passed: {{ df_output.stdout_lines[-1].split()[3] }} MB available on /.
+
+    - name: Verify Docker daemon is running and responsive
+      ansible.builtin.command:
+        cmd: docker info --format '{{ "{{" }}.ServerVersion{{ "}}" }}'
+      register: docker_version
+      changed_when: false
+      check_mode: false
+
+    - name: Report Docker daemon version
+      ansible.builtin.debug:
+        msg: "Docker daemon healthy (ServerVersion {{ docker_version.stdout }})"
+
+    - name: Check if managed container is currently running
+      ansible.builtin.command:
+        cmd: "docker inspect --format '{{ \"{{\" }}.State.Running{{ \"}}\" }}' {{ container_name }}"
+      register: managed_container_state
+      failed_when: false
+      changed_when: false
+      check_mode: false
+
+    - name: Check listening TCP ports on host
+      ansible.builtin.command:
+        cmd: ss -ltnH
+      register: listening_ports
+      failed_when: false
+      changed_when: false
+      check_mode: false
+
+    - name: Verify target host port is either free or owned by the managed container
+      ansible.builtin.assert:
+        that:
+          - >-
+            (':' ~ (host_port | string) ~ ' ') not in (listening_ports.stdout | default(''))
+            or (managed_container_state.rc == 0 and managed_container_state.stdout | trim == 'true')
+        fail_msg: "Port {{ host_port }} is already bound by an unmanaged process!"
+        success_msg: "Port {{ host_port }} availability check passed."
+
+    - name: Ensure deployment state directory exists
+      ansible.builtin.file:
+        path: "{{ state_dir }}"
+        state: directory
+        mode: "0755"

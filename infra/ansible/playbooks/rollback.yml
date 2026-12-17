@@ -1,0 +1,60 @@
+---
+- name: Rollback Container to Previous Known-Good Image
+  hosts: app_servers
+  serial: 1
+  gather_facts: false
+
+  vars_files:
+    - ../group_vars/all.yml
+
+  vars:
+    previous_image_file: "{{ state_dir }}/previous_image.txt"
+
+  tasks:
+    - name: Check if recorded previous_image_file exists
+      ansible.builtin.stat:
+        path: "{{ previous_image_file }}"
+      register: prev_file_stat
+
+    - name: Read previous image tag from state file when rollback_image is omitted
+      ansible.builtin.slurp:
+        src: "{{ previous_image_file }}"
+      register: prev_file_content
+      when:
+        - rollback_image is not defined or (rollback_image | length == 0)
+        - prev_file_stat.stat.exists
+
+    - name: Resolve effective rollback image tag
+      ansible.builtin.set_fact:
+        effective_rollback_image: >-
+          {{
+            rollback_image
+            if (rollback_image is defined and (rollback_image | length > 0))
+            else ((prev_file_content.content | b64decode | trim) if prev_file_stat.stat.exists else '')
+          }}
+
+    - name: Assert a valid rollback image tag is available
+      ansible.builtin.assert:
+        that:
+          - effective_rollback_image | length > 0
+        fail_msg: "No previous known-good image tag available for rollback."
+
+    - name: Remove unhealthy container
+      ansible.builtin.command:
+        cmd: "docker rm -f {{ container_name }}"
+      register: rm_failed_container
+      failed_when: false
+      changed_when: rm_failed_container.rc == 0
+
+    - name: Restore previous known-good container release
+      ansible.builtin.command:
+        cmd: >-
+          docker run -d
+          --name {{ container_name }}
+          --restart unless-stopped
+          -p {{ host_port }}:{{ app_port }}
+          -e APP_NAME={{ app_name }}
+          -e APP_ENV={{ app_environment }}
+          -e SIMULATE_FAILURE=false
+          {{ effective_rollback_image }}
+      changed_when: true

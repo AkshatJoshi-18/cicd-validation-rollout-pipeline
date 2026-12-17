@@ -1,0 +1,28 @@
+plugin: amazon.aws.aws_ec2
+
+regions:
+  - us-east-1
+
+filters:
+  tag:Environment: stage
+  tag:Role: app-server
+  instance-state-name: running
+
+keyed_groups:
+  - key: tags.Environment
+    prefix: env
+    separator: "_"
+  - key: tags.Role
+    prefix: role
+    separator: "_"
+
+groups:
+  app_servers: "'app-server' in (tags.Role | default(''))"
+
+hostnames:
+  - tag:Name
+  - private-ip-address
+
+compose:
+  ansible_host: public_ip_address | default(private_ip_address)
+  ansible_user: "'ubuntu'"

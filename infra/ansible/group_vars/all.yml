@@ -1,0 +1,19 @@
+---
+app_name: "cicd-validation-rollout-api"
+container_name: "cicd-rollout-app"
+app_port: 8080
+host_port: 8080
+health_path: "/api/v1/health"
+state_dir: "/tmp/cicd-rollout-state"
+min_free_disk_mb: 512
+app_environment: "stage"
+app_version: "1.0.0"
+commit_sha: "local"
+build_number: "0"
+simulate_failure: "false"
+target_image: "cicd-validation-rollout-api:latest"
+run_health_verification: false
+verify_retries: 10
+verify_interval_sec: 2
+verify_timeout_sec: 3
+report_path: ""

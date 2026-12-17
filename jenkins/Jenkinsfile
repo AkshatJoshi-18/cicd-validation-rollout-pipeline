@@ -1,0 +1,184 @@
+// Jenkins Declarative Pipeline — Continuous Deployment (CD) Only
+// CI validation (lint, unit tests, Dockerfile lint, Terraform validate, Ansible syntax) runs in GitHub Actions.
+
+pipeline {
+    agent any
+
+    options {
+        timestamps()
+        ansiColor('xterm')
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        timeout(time: 45, unit: 'MINUTES')
+    }
+
+    parameters {
+        string(
+            name: 'DOCKER_REGISTRY',
+            defaultValue: 'ghcr.io/your-org',
+            description: 'Container registry prefix (e.g., 123456789012.dkr.ecr.us-east-1.amazonaws.com or ghcr.io/org)'
+        )
+        string(
+            name: 'IMAGE_NAME',
+            defaultValue: 'cicd-validation-rollout-api',
+            description: 'Container repository/image name'
+        )
+        booleanParam(
+            name: 'SIMULATE_PROD_FAILURE',
+            defaultValue: false,
+            description: 'Set true to inject SIMULATE_FAILURE=true in Production and test automatic rollback'
+        )
+        booleanParam(
+            name: 'RUN_TERRAFORM_PLAN',
+            defaultValue: true,
+            description: 'Run Terraform plan dry-run during pre-deployment validation'
+        )
+    }
+
+    environment {
+        APP_NAME          = 'cicd-validation-rollout-api'
+        APP_PORT          = '8080'
+        HEALTH_PATH       = '/api/v1/health'
+        TF_IN_AUTOMATION  = 'true'
+        ANSIBLE_CONFIG    = "${WORKSPACE}/infra/ansible/ansible.cfg"
+        AWS_DEFAULT_REGION = 'us-east-1'
+    }
+
+    stages {
+        stage('Checkout & Compute Version Metadata') {
+            steps {
+                checkout scm
+                script {
+                    env.GIT_SHORT_SHA = sh(
+                        script: 'git rev-parse --short=7 HEAD',
+                        returnStdout: true
+                    ).trim()
+                    env.BUILD_TIMESTAMP = sh(
+                        script: 'date -u +"%Y-%m-%dT%H:%M:%SZ"',
+                        returnStdout: true
+                    ).trim()
+                    env.IMAGE_TAG   = "v1.0.${env.BUILD_NUMBER}-${env.GIT_SHORT_SHA}"
+                    env.FULL_IMAGE  = "${params.DOCKER_REGISTRY}/${params.IMAGE_NAME}:${env.IMAGE_TAG}"
+                    env.LATEST_IMAGE = "${params.DOCKER_REGISTRY}/${params.IMAGE_NAME}:latest"
+                }
+                echo "Preparing CD rollout for ${env.FULL_IMAGE} (commit ${env.GIT_SHORT_SHA})"
+            }
+        }
+
+        stage('Build & Push Versioned Docker Image') {
+            steps {
+                withCredentials([usernamePassword(
+                    credentialsId: 'docker-registry-credentials',
+                    usernameVariable: 'REGISTRY_USER',
+                    passwordVariable: 'REGISTRY_TOKEN'
+                )]) {
+                    sh '''
+                        set -euo pipefail
+                        echo "${REGISTRY_TOKEN}" | docker login "${DOCKER_REGISTRY}" -u "${REGISTRY_USER}" --password-stdin
+
+                        docker build \
+                          --file app/Dockerfile \
+                          --build-arg APP_NAME="${APP_NAME}" \
+                          --build-arg APP_VERSION="${IMAGE_TAG}" \
+                          --build-arg APP_ENV="staging" \
+                          --build-arg COMMIT_SHA="${GIT_SHORT_SHA}" \
+                          --build-arg BUILD_NUMBER="${BUILD_NUMBER}" \
+                          --build-arg BUILD_TIMESTAMP="${BUILD_TIMESTAMP}" \
+                          --tag "${FULL_IMAGE}" \
+                          --tag "${LATEST_IMAGE}" \
+                          app/
+
+                        docker push "${FULL_IMAGE}"
+                        docker push "${LATEST_IMAGE}"
+                    '''
+                }
+            }
+        }
+
+        stage('Pre-Deployment Validation (Terraform Plan & Ansible Dry-Run)') {
+            steps {
+                sh '''
+                    set -euo pipefail
+                    if [ "${RUN_TERRAFORM_PLAN}" = "true" ]; then
+                      for env_dir in stage prod; do
+                        echo "=== Terraform Plan Dry-Run: ${env_dir} ==="
+                        terraform -chdir="infra/terraform/${env_dir}" init -input=false
+                        terraform -chdir="infra/terraform/${env_dir}" plan -input=false -lock=false
+                      done
+                    fi
+
+                    echo "=== Ansible Precheck & Deploy Dry-Run (Staging) ==="
+                    ansible-playbook \
+                      -i infra/ansible/inventory/stage_aws_ec2.yml \
+                      infra/ansible/playbooks/precheck.yml \
+                      --extra-vars "target_image=${FULL_IMAGE} app_environment=stage"
+
+                    ansible-playbook \
+                      -i infra/ansible/inventory/stage_aws_ec2.yml \
+                      infra/ansible/playbooks/deploy.yml \
+                      --check --diff \
+                      --extra-vars "target_image=${FULL_IMAGE} app_version=${IMAGE_TAG} commit_sha=${GIT_SHORT_SHA} build_number=${BUILD_NUMBER} app_environment=stage"
+                '''
+            }
+        }
+
+        stage('Deploy to Staging & Verify Health') {
+            steps {
+                sh '''
+                    set -euo pipefail
+                    ansible-playbook \
+                      -i infra/ansible/inventory/stage_aws_ec2.yml \
+                      infra/ansible/playbooks/deploy.yml \
+                      --extra-vars "target_image=${FULL_IMAGE} app_version=${IMAGE_TAG} commit_sha=${GIT_SHORT_SHA} build_number=${BUILD_NUMBER} app_environment=stage run_health_verification=true report_path=${WORKSPACE}/rollout-report-stage.json"
+                '''
+            }
+        }
+
+        stage('Manual Approval Gate (Production)') {
+            steps {
+                script {
+                    timeout(time: 15, unit: 'MINUTES') {
+                        input(
+                            message: "Staging rollout for ${env.IMAGE_TAG} succeeded. Approve Production deployment?",
+                            ok: 'Deploy to Production',
+                            submitter: 'release-managers,admin'
+                        )
+                    }
+                }
+            }
+        }
+
+        stage('Deploy to Production & Automated Rollback Verification') {
+            steps {
+                sh '''
+                    set -euo pipefail
+                    echo "=== Production Precheck ==="
+                    ansible-playbook \
+                      -i infra/ansible/inventory/prod_aws_ec2.yml \
+                      infra/ansible/playbooks/precheck.yml \
+                      --extra-vars "target_image=${FULL_IMAGE} app_environment=prod"
+
+                    echo "=== Production Rolling Deployment + Health Verification ==="
+                    ansible-playbook \
+                      -i infra/ansible/inventory/prod_aws_ec2.yml \
+                      infra/ansible/playbooks/deploy.yml \
+                      --extra-vars "target_image=${FULL_IMAGE} app_version=${IMAGE_TAG} commit_sha=${GIT_SHORT_SHA} build_number=${BUILD_NUMBER} app_environment=prod simulate_failure=${SIMULATE_PROD_FAILURE} run_health_verification=true report_path=${WORKSPACE}/rollout-report-prod.json"
+                '''
+            }
+        }
+    }
+
+    post {
+        always {
+            archiveArtifacts artifacts: 'rollout-report-*.json', allowEmptyArchive: true
+            sh 'docker logout "${DOCKER_REGISTRY}" >/dev/null 2>&1 || true'
+            cleanWs(cleanWhenNotBuilt: false, deleteDirs: true, disableDeferredWipeout: true, notFailBuild: true)
+        }
+        success {
+            echo "CD Pipeline SUCCEEDED: ${env.FULL_IMAGE} is live and healthy in Staging and Production."
+        }
+        failure {
+            echo "CD Pipeline FAILED or triggered automated rollback. Inspect archived rollout-report-*.json for details."
+        }
+    }
+}
