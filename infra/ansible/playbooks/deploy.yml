@@ -76,6 +76,13 @@
       changed_when: true
 
     - name: Verify rollout health and automatically roll back on failure
+      vars:
+        rb_extra_vars: "rollback_image={{ previous_image }} app_environment={{ app_environment }}"
+        rb_cmd: >-
+          ansible-playbook -i {{ inventory_file }}
+          {{ playbook_dir }}/rollback.yml
+          --limit {{ inventory_hostname }}
+          --extra-vars '{{ rb_extra_vars }}'
       ansible.builtin.command:
         cmd: >-
           python3 {{ playbook_dir }}/../../../scripts/verify_and_rollback.py
@@ -90,7 +97,7 @@
           --interval {{ verify_interval_sec }}
           --timeout {{ verify_timeout_sec }}
           {% if previous_image | length > 0 %}
-          --rollback-cmd "ansible-playbook -i {{ inventory_file }} {{ playbook_dir }}/rollback.yml --limit {{ inventory_hostname }} --extra-vars 'rollback_image={{ previous_image }} app_environment={{ app_environment }}'"
+          --rollback-cmd "{{ rb_cmd }}"
           {% endif %}
           {% if report_path | length > 0 %}
           --report-path {{ report_path }}
